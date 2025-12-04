@@ -1,0 +1,309 @@
+#!/usr/bin/env bash
+#
+#   Salobot CTF Scanner :: v3.0
+#   Customized for: Salobot
+#
+set -euo pipefail
+
+# --- [0] Colores & globals ---
+C_RST="\e[0m"
+C_RED="\e[31m"
+C_GRN="\e[32m"
+C_YEL="\e[33m"
+C_BLU="\e[34m"
+C_CYN="\e[36m"
+C_PUR="\e[35m"
+C_BOLD="\e[1m"
+
+TARGET_IP=""
+MACHINE_NAME=""
+MACHINE_DIR=""
+OUTPUT_DIR=""
+LOG_FILE=""
+OPEN_PORTS_CSV=""
+# Usuario original que lanzó sudo
+ORIG_USER="${SUDO_USER:-$USER}"
+
+trap 'echo -e "\n\n${C_YEL}[!] Salobot ha abortado la misión.${C_RST}"; exit 1' INT
+
+# --- [1] Helpers ---
+print_info()  { echo -e "${C_BLU}[*] $1${C_RST}"; }
+print_succ()  { echo -e "${C_GRN}[+] $1${C_RST}"; }
+print_warn()  { echo -e "${C_YEL}[!] $1${C_RST}"; }
+print_err()   { echo -e "${C_RED}[-] $1${C_RST}"; }
+print_tip()   { echo -e "${C_PUR}  [i] TIP:${C_RST} $1"; }
+
+imprimir_comando() {
+    echo -e "${C_PUR}  [>] CMD:${C_RST} ${C_CYN}$1${C_RST}"
+}
+
+log() { [[ -n "${LOG_FILE}" ]] && echo "$1" >> "${LOG_FILE}"; }
+
+ask_yes_no() {
+    local prompt="$1"
+    local default="${2:-N}" # S o N
+    local ans
+    echo -en "${C_YEL}[?] ${prompt} [s/n] (Defecto: $default): ${C_RST}"
+    read -r ans
+    ans="${ans:-$default}"
+    [[ "${ans,,}" =~ ^(s|si|y|yes|1)$ ]]
+}
+
+show_banner() {
+    clear
+    echo -e "${C_CYN}"
+    echo "   ____        _       _           _   "
+    echo "  / ___|  __ _| | ___ | |__   ___ | |_ "
+    echo "  \___ \ / _\` | |/ _ \| '_ \ / _ \| __|"
+    echo "   ___) | (_| | | (_) | |_) | (_) | |_ "
+    echo "  |____/ \__,_|_|\___/|_.__/ \___/ \__|"
+    echo -e "${C_RST}"
+    echo -e "${C_BLU}=========================================================${C_RST}"
+    echo -e "   ${C_BOLD}AutoEnum Scanner${C_RST} :: ${C_YEL}v3.0 Salobot Edition${C_RST}"
+    echo -e "=========================================================${C_RST}"
+    echo
+}
+
+usage() {
+    echo -e "Uso: sudo $0 -t <IP> -n <NombreMaquina>"
+    echo -e "   -t  IP objetivo"
+    echo -e "   -n  Nombre de la máquina (para carpetas)"
+    exit 1
+}
+
+# --- [2] Validaciones y Setup ---
+check_root() {
+    if [[ "${EUID}" -ne 0 ]]; then
+        print_err "Ejecutar como root (sudo)."
+        exit 1
+    fi
+}
+
+check_deps() {
+    local deps=(ping nmap awk grep cut sudo xsltproc curl gobuster whatweb)
+    for cmd in "${deps[@]}"; do
+        if ! command -v "$cmd" >/dev/null 2>&1; then
+            print_err "Falta dependencia: $cmd. Instálala para continuar."
+            exit 1
+        fi
+    done
+}
+
+setup_dirs() {
+    MACHINE_DIR="${MACHINE_NAME}"
+    mkdir -p "${MACHINE_DIR}"/{nmap,content,exploits}
+    
+    OUTPUT_DIR="${MACHINE_DIR}/nmap"
+    LOG_FILE="${MACHINE_DIR}/resultado_${MACHINE_NAME}.txt"
+
+    if [[ ! -f "${LOG_FILE}" ]]; then
+        echo "Reporte Salobot para: ${MACHINE_NAME} ($TARGET_IP)" > "${LOG_FILE}"
+        echo "Fecha: $(date)" >> "${LOG_FILE}"
+        echo "=======================================" >> "${LOG_FILE}"
+    fi
+
+    # Ajustar permisos para que no queden como root:root y sean editables
+    chown -R "${ORIG_USER}:${ORIG_USER}" "${MACHINE_DIR}"
+    chmod -R 775 "${MACHINE_DIR}"
+    
+    print_succ "Directorio de trabajo: ${MACHINE_DIR}"
+}
+
+# --- [3] Fases Nmap ---
+detectar_os() {
+    print_info "FASE 1: Detección de OS (TTL)"
+    local ttl
+    ttl=$(ping -c1 -W1 "$TARGET_IP" 2>/dev/null | grep -oP "ttl=\d+" | cut -d'=' -f2)
+
+    if [[ -z "${ttl}" ]]; then
+        print_warn "No responde a Ping (ICMP bloqueado)."
+        log "OS Detect: Sin respuesta ICMP."
+        return
+    fi
+
+    local os="Desconocido"
+    if    (( ttl <= 64 ));  then os="Linux/Unix (TTL: ${ttl})"
+    elif (( ttl <= 128 )); then os="Windows (TTL: ${ttl})"
+    else                        os="Solaris/AIX/Otro (TTL: ${ttl})"
+    fi
+
+    print_succ "Sistema Operativo probable: $os"
+    log "OS: $os"
+}
+
+nmap_fast() {
+    print_info "FASE 2: Escaneo de puertos TCP (Rápido)"
+    local output_file="${OUTPUT_DIR}/fast_scan"
+    
+    # Usamos -oG para parsear más fácil
+    local cmd="nmap -n -Pn -sS --min-rate 5000 -p- --open -vvv -oG ${output_file} ${TARGET_IP}"
+    imprimir_comando "$cmd"
+    
+    # Ejecutamos y suprimimos salida excesiva en pantalla, solo mostramos puertos
+    eval "$cmd" > /dev/null 2>&1
+
+    # Extraer puertos del formato Grepable (-oG)
+    local raw_ports
+    raw_ports=$(grep "Ports:" "${output_file}" | cut -d ":" -f 3 | sed 's/ \///g')
+    
+    # Limpieza avanzada para obtener solo los números separados por coma
+    OPEN_PORTS_CSV=$(grep -oP '\d+/open/tcp' "${output_file}" | cut -d '/' -f 1 | paste -sd ',' -)
+
+    if [[ -z "${OPEN_PORTS_CSV}" ]]; then
+        print_err "No se encontraron puertos abiertos."
+        exit 1
+    fi
+
+    print_succ "Puertos TCP abiertos: ${OPEN_PORTS_CSV}"
+    log "Puertos TCP: ${OPEN_PORTS_CSV}"
+}
+
+nmap_udp_top20() {
+    # Escaneo UDP opcional
+    if ask_yes_no "¿Escanear Top 20 puertos UDP?" "N"; then
+        print_info "Escaneando Top 20 UDP..."
+        local cmd="nmap -n -Pn -sU --top-ports 20 --open -oN ${OUTPUT_DIR}/udp_scan.nmap ${TARGET_IP}"
+        eval "$cmd"
+        log "Escaneo UDP realizado (ver udp_scan.nmap)"
+    fi
+}
+
+nmap_full() {
+    print_info "FASE 3: Escaneo de Servicios y Scripts (-sV -sC)"
+    local base_name="full_scan"
+    local cmd="nmap -n -Pn -sV -sC -p${OPEN_PORTS_CSV} -oA ${OUTPUT_DIR}/${base_name} ${TARGET_IP}"
+    
+    imprimir_comando "$cmd"
+    eval "$cmd"
+
+    # Generar HTML
+    if [[ -f "${OUTPUT_DIR}/${base_name}.xml" ]]; then
+        xsltproc "${OUTPUT_DIR}/${base_name}.xml" -o "${OUTPUT_DIR}/${base_name}.html" 2>/dev/null
+        print_succ "Reporte HTML creado en: ${OUTPUT_DIR}/${base_name}.html"
+    fi
+}
+
+nmap_vuln() {
+    print_info "FASE VULN: Escaneo de vulnerabilidades (NSE)"
+    local cmd="nmap -n -Pn --script vuln -p${OPEN_PORTS_CSV} -oN ${OUTPUT_DIR}/vulns.nmap ${TARGET_IP}"
+    imprimir_comando "$cmd"
+    
+    eval "$cmd"
+    print_succ "Resultados guardados en ${OUTPUT_DIR}/vulns.nmap"
+}
+
+# --- [4] Web Enum ---
+web_enum_auto() {
+    local http_ports=()
+    
+    IFS=',' read -r -a P_ARRAY <<< "${OPEN_PORTS_CSV}"
+    for p in "${P_ARRAY[@]}"; do
+        if [[ "$p" =~ ^(80|443|8000|8080|8443|3000|5000)$ ]]; then
+            http_ports+=("$p")
+        fi
+    done
+
+    if [ ${#http_ports[@]} -eq 0 ]; then
+        print_warn "No se detectaron puertos HTTP estándar."
+        if ! ask_yes_no "¿Forzar escaneo web manual?" "N"; then return; fi
+        echo -en "${C_YEL}[?] Introduce puerto: ${C_RST}"
+        read -r manual_port
+        http_ports+=("$manual_port")
+    fi
+
+    print_info "Servicios Web detectados: ${http_ports[*]}"
+
+    if ask_yes_no "¿Iniciar enumeración Web (WhatWeb + Gobuster)?" "S"; then
+        for port in "${http_ports[@]}"; do
+            run_web_tools "$port"
+        done
+    fi
+}
+
+run_web_tools() {
+    local port="$1"
+    local proto="http"
+    [[ "$port" == "443" || "$port" == "8443" ]] && proto="https"
+    
+    local url="${proto}://${TARGET_IP}:${port}"
+    local web_out="${MACHINE_DIR}/content/port_${port}"
+    mkdir -p "$web_out"
+
+    print_info "Analizando $url..."
+
+    whatweb --color=never -a 3 "$url" | tee "${web_out}/whatweb.txt"
+    
+    local wordlist="/usr/share/wordlists/dirb/common.txt"
+    if [[ ! -f "$wordlist" ]]; then
+        wordlist="/usr/share/seclists/Discovery/Web-Content/common.txt"
+    fi
+    
+    if [[ -f "$wordlist" ]]; then
+        print_info "Ejecutando Gobuster..."
+        gobuster dir -u "$url" -w "$wordlist" -x php,txt,html,sh,cgi -k -t 50 -o "${web_out}/gobuster.txt" --no-error
+    else
+        print_err "No se encontró wordlist common.txt."
+    fi
+}
+
+# --- [5] Sugerencias ---
+tips_finales() {
+    log ""
+    log "--- TIPS PARA SALOBOT ---"
+    if [[ "$OPEN_PORTS_CSV" == *"21"* ]]; then print_tip "FTP: Revisa acceso anónimo -> ftp $TARGET_IP"; fi
+    if [[ "$OPEN_PORTS_CSV" == *"445"* ]]; then print_tip "SMB: Enumera usuarios -> enum4linux -a $TARGET_IP"; fi
+    if [[ "$OPEN_PORTS_CSV" == *"139"* ]]; then print_tip "SMB: CrackMapExec -> crackmapexec smb $TARGET_IP"; fi
+    if [[ "$OPEN_PORTS_CSV" == *"161"* ]]; then print_tip "SNMP: Revisa community strings -> onesixtyone $TARGET_IP"; fi
+    if [[ "$OPEN_PORTS_CSV" == *"53"* ]]; then  print_tip "DNS: Intenta transferencia de zona -> dig axfr @$TARGET_IP"; fi
+}
+
+# --- Main ---
+
+while getopts "t:n:h" opt; do
+  case $opt in
+    t) TARGET_IP="$OPTARG" ;;
+    n) MACHINE_NAME="$OPTARG" ;;
+    h) usage ;;
+    *) usage ;;
+  esac
+done
+
+check_root
+check_deps
+
+if [[ -z "$TARGET_IP" || -z "$MACHINE_NAME" ]]; then
+    show_banner
+    if [[ -z "$MACHINE_NAME" ]]; then
+        echo -en "${C_YEL}[?] Nombre de la máquina: ${C_RST}"
+        read -r MACHINE_NAME
+    fi
+    if [[ -z "$TARGET_IP" ]]; then
+        echo -en "${C_YEL}[?] IP Objetivo: ${C_RST}"
+        read -r TARGET_IP
+    fi
+else
+    show_banner
+fi
+
+if [[ -z "$TARGET_IP" || -z "$MACHINE_NAME" ]]; then usage; fi
+
+setup_dirs
+detectar_os
+nmap_fast
+nmap_udp_top20
+
+if ask_yes_no "¿Ejecutar escaneo de servicios (-sV -sC)?" "S"; then
+    nmap_full
+fi
+
+if ask_yes_no "¿Ejecutar escaneo de vulnerabilidades (--script vuln)?" "N"; then
+    nmap_vuln
+fi
+
+web_enum_auto
+tips_finales
+
+chown -R "${ORIG_USER}:${ORIG_USER}" "${MACHINE_DIR}"
+
+echo
+print_succ "Misión completada, Salobot. Resultados en: ${MACHINE_DIR}"
